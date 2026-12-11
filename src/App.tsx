@@ -92,15 +92,17 @@ function SpotPulseConsole({ bridge }: { bridge: ClerkSessionBridge }) {
   const [isAddingTemplate, setIsAddingTemplate] = useState(false);
   const prefsHydratedRef = useRef(false);
   const templateReqSeqRef = useRef(0);
+  const getAuthTokenRef = useRef(bridge.getAuthToken);
+  getAuthTokenRef.current = bridge.getAuthToken;
 
   const buildHeaders = useCallback(async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token = await bridge.getAuthToken();
+    const token = await getAuthTokenRef.current();
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
     return headers;
-  }, [bridge]);
+  }, []);
 
   const persistPreferencesToDb = useCallback(
     async (prefs: ConnectPreferences, defaultRegion: string) => {
@@ -150,12 +152,14 @@ function SpotPulseConsole({ bridge }: { bridge: ClerkSessionBridge }) {
     async (regionCode: string, forceRefresh = false) => {
       const seq = ++templateReqSeqRef.current;
       setLoadingTemplates(true);
+      const abortCtrl = new AbortController();
+      const timeoutId = window.setTimeout(() => abortCtrl.abort(), 15_000);
       try {
         const headers = await buildHeaders();
         const url = `/api/templates?region=${encodeURIComponent(regionCode)}${
           forceRefresh ? '&refresh=1' : ''
         }`;
-        const res = await fetch(url, { headers });
+        const res = await fetch(url, { headers, signal: abortCtrl.signal });
         if (seq !== templateReqSeqRef.current) return;
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
@@ -177,6 +181,7 @@ function SpotPulseConsole({ bridge }: { bridge: ClerkSessionBridge }) {
           setSelectedTemplateId('');
         }
       } finally {
+        window.clearTimeout(timeoutId);
         if (seq === templateReqSeqRef.current) {
           setLoadingTemplates(false);
         }
@@ -679,16 +684,6 @@ function SpotPulseConsole({ bridge }: { bridge: ClerkSessionBridge }) {
     }
   };
 
-  if (accessDeniedMsg) {
-    return (
-      <AccessDeniedScreen
-        email={bridge.operatorEmail}
-        message={accessDeniedMsg}
-        onSignOut={bridge.signOut}
-      />
-    );
-  }
-
   const metrics = useMemo(
     () => computeFleetMetrics(instances, nowMs),
     [instances, nowMs]
@@ -713,6 +708,16 @@ function SpotPulseConsole({ bridge }: { bridge: ClerkSessionBridge }) {
       ).length,
     [regions]
   );
+
+  if (accessDeniedMsg) {
+    return (
+      <AccessDeniedScreen
+        email={bridge.operatorEmail}
+        message={accessDeniedMsg}
+        onSignOut={bridge.signOut}
+      />
+    );
+  }
 
   const sectionTitle =
     section === 'fleet'

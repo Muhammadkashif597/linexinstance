@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClerkLoaded,
   ClerkLoading,
@@ -499,7 +499,29 @@ function ClerkAuthenticatedShell({
   const { user } = useUser();
   const { signOut } = useClerk();
 
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const signOutRef = useRef(signOut);
+  signOutRef.current = signOut;
+
   const email = user?.primaryEmailAddress?.emailAddress ?? null;
+
+  const getAuthToken = useCallback(() => getTokenRef.current(), []);
+  const handleSignOut = useCallback(async () => {
+    await signOutRef.current({ redirectUrl: '/' });
+  }, []);
+  const userMenu = useMemo(() => <UserButton />, []);
+
+  const bridge = useMemo<ClerkSessionBridge>(
+    () => ({
+      clerkEnabled: true,
+      operatorEmail: email,
+      getAuthToken,
+      userMenu,
+      signOut: handleSignOut,
+    }),
+    [email, getAuthToken, userMenu, handleSignOut]
+  );
 
   return (
     <>
@@ -514,17 +536,7 @@ function ClerkAuthenticatedShell({
           <ClerkEmailSignInForm />
         </Show>
 
-        <Show when="signed-in">
-          {children({
-            clerkEnabled: true,
-            operatorEmail: email,
-            getAuthToken: () => getToken(),
-            userMenu: <UserButton />,
-            signOut: async () => {
-              await signOut({ redirectUrl: '/' });
-            },
-          })}
-        </Show>
+        <Show when="signed-in">{children(bridge)}</Show>
       </ClerkLoaded>
     </>
   );
@@ -754,6 +766,27 @@ export function ClerkGate({ children }: ClerkGateProps) {
     };
   }, [retryTick]);
 
+  const sandboxBridge = useMemo<ClerkSessionBridge>(
+    () => ({
+      clerkEnabled: false,
+      operatorEmail: null,
+      getAuthToken: async () => null,
+      userMenu: (
+        <button
+          type="button"
+          onClick={() => setSandboxEntered(false)}
+          className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          Sign Out
+        </button>
+      ),
+      signOut: async () => {
+        setSandboxEntered(false);
+      },
+    }),
+    []
+  );
+
   if (!config) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
@@ -807,25 +840,5 @@ export function ClerkGate({ children }: ClerkGateProps) {
     );
   }
 
-  return (
-    <>
-      {children({
-        clerkEnabled: false,
-        operatorEmail: null,
-        getAuthToken: async () => null,
-        userMenu: (
-          <button
-            type="button"
-            onClick={() => setSandboxEntered(false)}
-            className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Sign Out
-          </button>
-        ),
-        signOut: async () => {
-          setSandboxEntered(false);
-        },
-      })}
-    </>
-  );
+  return <>{children(sandboxBridge)}</>;
 }

@@ -410,7 +410,8 @@ export class SpotControllerService {
     } else {
       try {
         const res = await this.getClient(cleanRegion).send(
-          new DescribeLaunchTemplatesCommand({ MaxResults: 100 })
+          new DescribeLaunchTemplatesCommand({ MaxResults: 100 }),
+          { abortSignal: AbortSignal.timeout(10_000) }
         );
         detected = (res.LaunchTemplates ?? [])
           .filter((lt): lt is typeof lt & { LaunchTemplateId: string } =>
