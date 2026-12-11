@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import type { BackgroundJob, JobKind } from '../src/types/spot';
-import type { SpotDatabase } from './db';
+import type { BackgroundJob, JobKind } from '../src/types/spot.js';
+import type { SpotDatabase } from './db.js';
 
 export class ServerJobQueue {
   private readonly db: SpotDatabase;

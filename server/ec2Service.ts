@@ -24,15 +24,15 @@ import type {
   RegionSyncOutcome,
   SpotInstanceRecord,
   TemplateSyncState,
-} from '../src/types/spot';
+} from '../src/types/spot.js';
 import {
   getRegionMetadata,
   isValidAwsRegion,
   isValidLaunchTemplateId,
   type ValidatedCustomTemplateInput,
   type ValidatedLaunchInput,
-} from '../src/utils/spotFleet';
-import type { SpotDatabase } from './db';
+} from '../src/utils/spotFleet.js';
+import type { SpotDatabase } from './db.js';
 
 const MANAGED_TAG_KEY = 'ManagedBy';
 const MANAGED_TAG_VALUE = 'spotpulse-mumbai';

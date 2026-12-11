@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
 import type {
   BackgroundJob,
   ConnectFormatMode,
@@ -12,7 +13,7 @@ import type {
   RegionOptInStatus,
   SpotInstanceRecord,
   TemplateSyncState,
-} from '../src/types/spot';
+} from '../src/types/spot.js';
 
 export interface StoredRegionSync {
   regionCode: string;
@@ -48,11 +49,51 @@ export interface StoredTemplateRegionSync {
   lastSyncedAt: string | null;
 }
 
-export class SpotDatabase {
-  private readonly db: DatabaseSync;
-  public readonly filePath: string;
+interface FallbackStoreData {
+  instances: Record<string, SpotInstanceRecord & { launchedByEmail?: string | null }>;
+  regionSyncs: Record<string, StoredRegionSync>;
+  jobs: BackgroundJob[];
+  preferences: Record<string, StoredOperatorPreferences>;
+  operators: Record<string, OperatorProfile>;
+  customTemplates: Record<string, StoredCustomTemplate>;
+  templateRegionSyncs: Record<string, StoredTemplateRegionSync>;
+}
 
-  constructor(dbPath?: string) {
+const requireNodeBuiltin = createRequire(import.meta.url);
+
+function loadSqliteConstructor():
+  | (new (location: string) => NodeDatabaseSync)
+  | null {
+  try {
+    const mod = requireNodeBuiltin('node:sqlite') as {
+      DatabaseSync?: new (location: string) => NodeDatabaseSync;
+    };
+    return typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    return null;
+  }
+}
+
+function createEmptyFallbackData(): FallbackStoreData {
+  return {
+    instances: {},
+    regionSyncs: {},
+    jobs: [],
+    preferences: {},
+    operators: {},
+    customTemplates: {},
+    templateRegionSyncs: {},
+  };
+}
+
+export class SpotDatabase {
+  private readonly db: NodeDatabaseSync | null;
+  private readonly fallback: FallbackStoreData | null;
+  private readonly fallbackJsonPath: string | null;
+  public readonly filePath: string;
+  public readonly storageEngine: 'sqlite' | 'memory-json';
+
+  constructor(dbPath?: string, options?: { forceFallback?: boolean }) {
     const envPath = process.env.SPOTPULSE_DB_PATH?.trim();
     const defaultPath =
       envPath ||
@@ -62,29 +103,89 @@ export class SpotDatabase {
     const resolvedPath = dbPath ?? defaultPath;
     this.filePath = resolvedPath;
 
-    if (resolvedPath !== ':memory:') {
-      const dir = path.dirname(resolvedPath);
-      fs.mkdirSync(dir, { recursive: true });
+    let sqliteInstance: NodeDatabaseSync | null = null;
+    if (!options?.forceFallback) {
+      const DatabaseSyncCtor = loadSqliteConstructor();
+      if (DatabaseSyncCtor) {
+        try {
+          if (resolvedPath !== ':memory:') {
+            const dir = path.dirname(resolvedPath);
+            fs.mkdirSync(dir, { recursive: true });
+          }
+          sqliteInstance = new DatabaseSyncCtor(resolvedPath);
+          try {
+            sqliteInstance.exec(`
+              PRAGMA journal_mode = WAL;
+              PRAGMA synchronous = NORMAL;
+              PRAGMA foreign_keys = ON;
+              PRAGMA busy_timeout = 5000;
+            `);
+          } catch {
+            sqliteInstance.exec(`
+              PRAGMA foreign_keys = ON;
+              PRAGMA busy_timeout = 5000;
+            `);
+          }
+        } catch {
+          sqliteInstance = null;
+        }
+      }
     }
 
-    this.db = new DatabaseSync(resolvedPath);
-    try {
-      this.db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
-      `);
-    } catch {
-      this.db.exec(`
-        PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
-      `);
+    if (sqliteInstance) {
+      this.db = sqliteInstance;
+      this.fallback = null;
+      this.fallbackJsonPath = null;
+      this.storageEngine = 'sqlite';
+      this.initSchema();
+    } else {
+      this.db = null;
+      this.storageEngine = 'memory-json';
+      this.fallbackJsonPath =
+        resolvedPath === ':memory:'
+          ? null
+          : process.env.VERCEL === '1'
+            ? '/tmp/spotpulse-state.json'
+            : `${resolvedPath}.json`;
+      this.fallback = this.loadFallbackFromDisk();
     }
-    this.initSchema();
+  }
+
+  private loadFallbackFromDisk(): FallbackStoreData {
+    if (!this.fallbackJsonPath) return createEmptyFallbackData();
+    try {
+      if (fs.existsSync(this.fallbackJsonPath)) {
+        const raw = fs.readFileSync(this.fallbackJsonPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<FallbackStoreData>;
+        return {
+          instances: parsed.instances ?? {},
+          regionSyncs: parsed.regionSyncs ?? {},
+          jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
+          preferences: parsed.preferences ?? {},
+          operators: parsed.operators ?? {},
+          customTemplates: parsed.customTemplates ?? {},
+          templateRegionSyncs: parsed.templateRegionSyncs ?? {},
+        };
+      }
+    } catch {
+      // Ignore corrupt or unreadable fallback cache
+    }
+    return createEmptyFallbackData();
+  }
+
+  private persistFallback(): void {
+    if (!this.fallback || !this.fallbackJsonPath) return;
+    try {
+      const dir = path.dirname(this.fallbackJsonPath);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(this.fallbackJsonPath, JSON.stringify(this.fallback), 'utf8');
+    } catch {
+      // Serverless read-only filesystem fallback — remain functional in memory
+    }
   }
 
   private initSchema(): void {
+    if (!this.db) return;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS spot_instances (
         instance_id TEXT PRIMARY KEY,
@@ -194,7 +295,7 @@ export class SpotDatabase {
   }
 
   public close(): void {
-    this.db.close();
+    this.db?.close();
   }
 
   // --- Spot Instances ---
@@ -203,6 +304,19 @@ export class SpotDatabase {
     record: SpotInstanceRecord,
     launchedByEmail?: string | null
   ): void {
+    if (!this.db) {
+      const fb = this.fallback!;
+      const prev = fb.instances[record.instanceId];
+      fb.instances[record.instanceId] = {
+        ...record,
+        privateIp: record.privateIp ?? prev?.privateIp ?? null,
+        autoTerminateAt: record.autoTerminateAt ?? prev?.autoTerminateAt ?? null,
+        launchedByEmail: prev?.launchedByEmail ?? launchedByEmail ?? null,
+      };
+      this.persistFallback();
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     this.db
       .prepare(
@@ -246,6 +360,13 @@ export class SpotDatabase {
     records: SpotInstanceRecord[],
     launchedByEmail?: string | null
   ): void {
+    if (!this.db) {
+      for (const record of records) {
+        this.upsertInstance(record, launchedByEmail);
+      }
+      return;
+    }
+
     this.db.exec('BEGIN');
     try {
       for (const record of records) {
@@ -258,17 +379,35 @@ export class SpotDatabase {
     }
   }
 
-  /**
-   * Reconciles a region's live AWS EC2 describe results with the local SQLite database:
-   * upserts all live records and marks previously active rows missing from AWS as terminated.
-   */
   public syncRegionInstances(
     region: string,
     liveRecords: SpotInstanceRecord[]
   ): void {
-    const nowIso = new Date().toISOString();
     const liveIdSet = new Set(liveRecords.map((r) => r.instanceId));
 
+    if (!this.db) {
+      const fb = this.fallback!;
+      for (const rec of liveRecords) {
+        this.upsertInstance(rec);
+      }
+      for (const rec of Object.values(fb.instances)) {
+        if (
+          rec.region === region &&
+          (rec.state === 'pending' ||
+            rec.state === 'running' ||
+            rec.state === 'shutting-down' ||
+            rec.state === 'stopping') &&
+          !liveIdSet.has(rec.instanceId)
+        ) {
+          rec.state = 'terminated';
+          rec.publicIp = null;
+        }
+      }
+      this.persistFallback();
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
     this.db.exec('BEGIN');
     try {
       for (const rec of liveRecords) {
@@ -306,6 +445,16 @@ export class SpotDatabase {
     autoTerminateAt: string,
     timerMinutes: number
   ): void {
+    if (!this.db) {
+      const rec = this.fallback!.instances[instanceId];
+      if (rec) {
+        rec.autoTerminateAt = autoTerminateAt;
+        rec.timerMinutes = timerMinutes;
+        this.persistFallback();
+      }
+      return;
+    }
+
     this.db
       .prepare(
         `UPDATE spot_instances
@@ -320,6 +469,16 @@ export class SpotDatabase {
     state: InstanceState,
     publicIp: string | null = null
   ): void {
+    if (!this.db) {
+      const rec = this.fallback!.instances[instanceId];
+      if (rec) {
+        rec.state = state;
+        rec.publicIp = publicIp;
+        this.persistFallback();
+      }
+      return;
+    }
+
     this.db
       .prepare(
         `UPDATE spot_instances
@@ -330,6 +489,14 @@ export class SpotDatabase {
   }
 
   public listInstances(regionFilter = 'all', limit = 200): SpotInstanceRecord[] {
+    if (!this.db) {
+      const all = Object.values(this.fallback!.instances)
+        .filter((r) => regionFilter === 'all' || r.region === regionFilter)
+        .sort((a, b) => b.launchTime.localeCompare(a.launchTime))
+        .slice(0, limit);
+      return all.map(({ launchedByEmail: _ignored, ...rest }) => ({ ...rest }));
+    }
+
     const rows = (
       regionFilter === 'all'
         ? this.db
@@ -383,6 +550,17 @@ export class SpotDatabase {
   }
 
   public listExpiredActiveInstances(nowIso: string): Array<{ instanceId: string; region: string }> {
+    if (!this.db) {
+      return Object.values(this.fallback!.instances)
+        .filter(
+          (r) =>
+            (r.state === 'pending' || r.state === 'running') &&
+            r.autoTerminateAt !== null &&
+            r.autoTerminateAt <= nowIso
+        )
+        .map((r) => ({ instanceId: r.instanceId, region: r.region }));
+    }
+
     const rows = this.db
       .prepare(
         `SELECT instance_id, region FROM spot_instances
@@ -398,6 +576,19 @@ export class SpotDatabase {
   // --- Region Sync Cache ---
 
   public upsertRegionSync(entry: StoredRegionSync): void {
+    if (!this.db) {
+      const fb = this.fallback!;
+      const prev = fb.regionSyncs[entry.regionCode];
+      fb.regionSyncs[entry.regionCode] = {
+        ...entry,
+        templateId: entry.templateId ?? prev?.templateId ?? null,
+        syncedAmiId: entry.syncedAmiId ?? prev?.syncedAmiId ?? null,
+        lastSyncedAt: entry.lastSyncedAt ?? prev?.lastSyncedAt ?? null,
+      };
+      this.persistFallback();
+      return;
+    }
+
     this.db
       .prepare(
         `INSERT INTO region_sync_cache (
@@ -426,6 +617,10 @@ export class SpotDatabase {
   }
 
   public listRegionSyncs(): StoredRegionSync[] {
+    if (!this.db) {
+      return Object.values(this.fallback!.regionSyncs).map((r) => ({ ...r }));
+    }
+
     const rows = this.db
       .prepare(
         `SELECT region_code, opt_in_status, template_sync_state, template_id,
@@ -456,6 +651,14 @@ export class SpotDatabase {
   // --- Background Jobs ---
 
   public insertJob(job: BackgroundJob): void {
+    if (!this.db) {
+      const fb = this.fallback!;
+      fb.jobs.unshift({ ...job });
+      if (fb.jobs.length > 100) fb.jobs.length = 100;
+      this.persistFallback();
+      return;
+    }
+
     this.db
       .prepare(
         `INSERT INTO background_jobs (
@@ -473,7 +676,6 @@ export class SpotDatabase {
         job.completedAt
       );
 
-    // Keep table compact (retain latest 100 jobs)
     this.db
       .prepare(
         `DELETE FROM background_jobs
@@ -490,6 +692,17 @@ export class SpotDatabase {
     detail: string | null,
     completedAt: string | null
   ): void {
+    if (!this.db) {
+      const found = this.fallback!.jobs.find((j) => j.id === id);
+      if (found) {
+        found.status = status;
+        found.detail = detail;
+        found.completedAt = completedAt;
+        this.persistFallback();
+      }
+      return;
+    }
+
     this.db
       .prepare(
         `UPDATE background_jobs
@@ -500,6 +713,13 @@ export class SpotDatabase {
   }
 
   public listJobs(limit = 25): BackgroundJob[] {
+    if (!this.db) {
+      return [...this.fallback!.jobs]
+        .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+        .slice(0, limit)
+        .map((j) => ({ ...j }));
+    }
+
     const rows = this.db
       .prepare(
         `SELECT id, kind, summary, region, status, detail, started_at, completed_at
@@ -531,6 +751,10 @@ export class SpotDatabase {
   }
 
   public hasRunningJobs(): boolean {
+    if (!this.db) {
+      return this.fallback!.jobs.some((j) => j.status === 'running');
+    }
+
     const row = this.db
       .prepare(`SELECT 1 AS found FROM background_jobs WHERE status = 'running' LIMIT 1`)
       .get() as { found?: number } | undefined;
@@ -540,6 +764,11 @@ export class SpotDatabase {
   // --- Operator Preferences ---
 
   public getOperatorPreferences(email: string): StoredOperatorPreferences | null {
+    if (!this.db) {
+      const pref = this.fallback!.preferences[email.toLowerCase()];
+      return pref ? { ...pref } : null;
+    }
+
     const row = this.db
       .prepare(
         `SELECT connect_mode, ssh_user, port, default_region
@@ -568,6 +797,12 @@ export class SpotDatabase {
     email: string,
     prefs: StoredOperatorPreferences
   ): void {
+    if (!this.db) {
+      this.fallback!.preferences[email.toLowerCase()] = { ...prefs };
+      this.persistFallback();
+      return;
+    }
+
     this.db
       .prepare(
         `INSERT INTO operator_preferences (
@@ -611,6 +846,11 @@ export class SpotDatabase {
   }
 
   public getOperatorByClerkId(clerkUserId: string): OperatorProfile | null {
+    if (!this.db) {
+      const found = this.fallback!.operators[clerkUserId];
+      return found ? { ...found } : null;
+    }
+
     const row = this.db
       .prepare(
         `SELECT clerk_user_id, email, full_name, first_login_at, last_login_at, login_count
@@ -631,13 +871,21 @@ export class SpotDatabase {
   }
 
   public getOperatorByEmail(email: string): OperatorProfile | null {
+    const normalized = email.trim().toLowerCase();
+    if (!this.db) {
+      const found = Object.values(this.fallback!.operators).find(
+        (op) => op.email === normalized
+      );
+      return found ? { ...found } : null;
+    }
+
     const row = this.db
       .prepare(
         `SELECT clerk_user_id, email, full_name, first_login_at, last_login_at, login_count
          FROM operators
          WHERE email = ?`
       )
-      .get(email.trim().toLowerCase()) as
+      .get(normalized) as
       | {
           clerk_user_id: string;
           email: string;
@@ -650,9 +898,6 @@ export class SpotDatabase {
     return row ? this.mapOperatorRow(row) : null;
   }
 
-  /**
-   * Recognizes an authenticated operator on sign-in and persists or updates their record in SQLite.
-   */
   public recordOperatorLogin(input: {
     clerkUserId: string;
     email: string;
@@ -665,6 +910,38 @@ export class SpotDatabase {
     const existing =
       this.getOperatorByClerkId(input.clerkUserId) ??
       this.getOperatorByEmail(normalizedEmail);
+
+    if (!this.db) {
+      const fb = this.fallback!;
+      if (!existing) {
+        const created: OperatorProfile = {
+          clerkUserId: input.clerkUserId,
+          email: normalizedEmail,
+          fullName: cleanName,
+          firstLoginAt: nowIso,
+          lastLoginAt: nowIso,
+          loginCount: 1,
+        };
+        fb.operators[input.clerkUserId] = created;
+        this.persistFallback();
+        return { operator: { ...created }, isFirstLogin: true };
+      }
+
+      if (existing.clerkUserId !== input.clerkUserId) {
+        delete fb.operators[existing.clerkUserId];
+      }
+      const updated: OperatorProfile = {
+        clerkUserId: input.clerkUserId,
+        email: normalizedEmail,
+        fullName: cleanName ?? existing.fullName,
+        firstLoginAt: existing.firstLoginAt,
+        lastLoginAt: nowIso,
+        loginCount: existing.loginCount + 1,
+      };
+      fb.operators[input.clerkUserId] = updated;
+      this.persistFallback();
+      return { operator: { ...updated }, isFirstLogin: false };
+    }
 
     if (!existing) {
       this.db
@@ -723,9 +1000,6 @@ export class SpotDatabase {
     };
   }
 
-  /**
-   * Ensures an authenticated operator exists in SQLite without incrementing login_count on routine polls.
-   */
   public touchOperatorSeen(input: {
     clerkUserId: string;
     email: string;
@@ -742,6 +1016,24 @@ export class SpotDatabase {
 
     const nowIso = new Date().toISOString();
     const nextName = input.fullName?.trim() || existing.fullName;
+
+    if (!this.db) {
+      const fb = this.fallback!;
+      if (existing.clerkUserId !== input.clerkUserId) {
+        delete fb.operators[existing.clerkUserId];
+      }
+      const touched: OperatorProfile = {
+        ...existing,
+        clerkUserId: input.clerkUserId,
+        email: normalizedEmail,
+        fullName: nextName,
+        lastLoginAt: nowIso,
+      };
+      fb.operators[input.clerkUserId] = touched;
+      this.persistFallback();
+      return { ...touched };
+    }
+
     this.db
       .prepare(
         `UPDATE operators
@@ -760,6 +1052,12 @@ export class SpotDatabase {
   }
 
   public listOperators(): OperatorProfile[] {
+    if (!this.db) {
+      return Object.values(this.fallback!.operators)
+        .sort((a, b) => b.lastLoginAt.localeCompare(a.lastLoginAt))
+        .map((op) => ({ ...op }));
+    }
+
     const rows = this.db
       .prepare(
         `SELECT clerk_user_id, email, full_name, first_login_at, last_login_at, login_count
@@ -794,6 +1092,22 @@ export class SpotDatabase {
     const cleanVersion = input.version.trim() || '$Latest';
     const cleanEmail = input.addedByEmail?.trim().toLowerCase() || null;
 
+    if (!this.db) {
+      const key = `${cleanRegion}::${cleanId}`;
+      const prev = this.fallback!.customTemplates[key];
+      const stored: StoredCustomTemplate = {
+        templateId: cleanId,
+        region: cleanRegion,
+        label: cleanLabel,
+        version: cleanVersion,
+        addedByEmail: cleanEmail ?? prev?.addedByEmail ?? null,
+        createdAt: prev?.createdAt ?? nowIso,
+      };
+      this.fallback!.customTemplates[key] = stored;
+      this.persistFallback();
+      return { ...stored };
+    }
+
     this.db
       .prepare(
         `INSERT INTO saved_templates (
@@ -817,15 +1131,34 @@ export class SpotDatabase {
   }
 
   public deleteCustomTemplate(templateId: string, region: string): boolean {
+    const cleanId = templateId.trim().toLowerCase();
+    const cleanRegion = region.trim();
+
+    if (!this.db) {
+      const key = `${cleanRegion}::${cleanId}`;
+      if (key in this.fallback!.customTemplates) {
+        delete this.fallback!.customTemplates[key];
+        this.persistFallback();
+        return true;
+      }
+      return false;
+    }
+
     const result = this.db
-      .prepare(
-        `DELETE FROM saved_templates WHERE template_id = ? AND region = ?`
-      )
-      .run(templateId.trim().toLowerCase(), region.trim());
+      .prepare(`DELETE FROM saved_templates WHERE template_id = ? AND region = ?`)
+      .run(cleanId, cleanRegion);
     return Number(result.changes ?? 0) > 0;
   }
 
   public listCustomTemplates(region?: string): StoredCustomTemplate[] {
+    if (!this.db) {
+      const cleanRegion = region?.trim();
+      return Object.values(this.fallback!.customTemplates)
+        .filter((t) => !cleanRegion || t.region === cleanRegion)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((t) => ({ ...t }));
+    }
+
     const rows = (
       region
         ? this.db
@@ -865,6 +1198,28 @@ export class SpotDatabase {
   // --- Per-Template Multi-Region Sync Map ---
 
   public upsertTemplateRegionSync(entry: StoredTemplateRegionSync): void {
+    const cleanTpl = entry.sourceTemplateId.trim().toLowerCase();
+    const cleanSrc = entry.sourceRegion.trim();
+    const cleanTarget = entry.targetRegion.trim();
+
+    if (!this.db) {
+      const key = `${cleanTpl}::${cleanTarget}`;
+      const prev = this.fallback!.templateRegionSyncs[key];
+      this.fallback!.templateRegionSyncs[key] = {
+        sourceTemplateId: cleanTpl,
+        sourceRegion: cleanSrc,
+        targetRegion: cleanTarget,
+        replicatedTemplateId:
+          entry.replicatedTemplateId ?? prev?.replicatedTemplateId ?? null,
+        syncedAmiId: entry.syncedAmiId ?? prev?.syncedAmiId ?? null,
+        status: entry.status,
+        syncError: entry.syncError,
+        lastSyncedAt: entry.lastSyncedAt ?? prev?.lastSyncedAt ?? null,
+      };
+      this.persistFallback();
+      return;
+    }
+
     this.db
       .prepare(
         `INSERT INTO template_region_syncs (
@@ -881,9 +1236,9 @@ export class SpotDatabase {
           updated_at = excluded.updated_at`
       )
       .run(
-        entry.sourceTemplateId.trim().toLowerCase(),
-        entry.sourceRegion.trim(),
-        entry.targetRegion.trim(),
+        cleanTpl,
+        cleanSrc,
+        cleanTarget,
         entry.replicatedTemplateId,
         entry.syncedAmiId,
         entry.status,
@@ -894,6 +1249,13 @@ export class SpotDatabase {
   }
 
   public listTemplateRegionSyncs(sourceTemplateId?: string): StoredTemplateRegionSync[] {
+    if (!this.db) {
+      const cleanTpl = sourceTemplateId?.trim().toLowerCase();
+      return Object.values(this.fallback!.templateRegionSyncs)
+        .filter((s) => !cleanTpl || s.sourceTemplateId === cleanTpl)
+        .map((s) => ({ ...s }));
+    }
+
     const rows = (
       sourceTemplateId
         ? this.db

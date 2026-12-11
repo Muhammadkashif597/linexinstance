@@ -2,7 +2,7 @@ import type {
   ConnectPreferences,
   InstanceState,
   SpotInstanceRecord,
-} from '../types/spot';
+} from '../types/spot.js';
 
 export const INSTANCE_ID_REGEX = /^i-[a-f0-9]{8,17}$/;
 export const LAUNCH_TEMPLATE_ID_REGEX = /^lt-[a-f0-9]{8,17}$/;

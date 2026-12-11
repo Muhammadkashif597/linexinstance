@@ -174,3 +174,32 @@ test('SpotDatabase saves, lists, deletes custom templates and tracks per-templat
   }
 });
 
+test('SpotDatabase fallback engine works cleanly when node:sqlite is unavailable (Vercel safety)', () => {
+  const db = new SpotDatabase(':memory:', { forceFallback: true });
+  try {
+    assert.equal(db.storageEngine, 'memory-json');
+
+    const { operator, isFirstLogin } = db.recordOperatorLogin({
+      clerkUserId: 'user_vercel_1',
+      email: 'ops@company.com',
+      fullName: 'Ops User',
+    });
+    assert.equal(isFirstLogin, true);
+    assert.equal(operator.email, 'ops@company.com');
+
+    db.saveCustomTemplate({
+      templateId: 'lt-0a9f21c84d5e10b22',
+      region: 'ap-south-1',
+      label: 'Primary Spot',
+      version: '$Latest',
+      addedByEmail: 'ops@company.com',
+    });
+    assert.equal(db.listCustomTemplates('ap-south-1').length, 1);
+    assert.equal(db.deleteCustomTemplate('lt-0a9f21c84d5e10b22', 'ap-south-1'), true);
+    assert.equal(db.listCustomTemplates('ap-south-1').length, 0);
+  } finally {
+    db.close();
+  }
+});
+
+

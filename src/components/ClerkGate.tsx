@@ -553,7 +553,7 @@ function PreviewEmailSignInScreen({
       return;
     }
     setError(
-      'Add CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY in Settings → Secrets to sign in with your Clerk users.'
+      'Clerk keys are not active on the server. Add CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY in your environment variables (Settings → Secrets or Vercel Project Settings → Environment Variables) and redeploy.'
     );
   };
 
@@ -705,6 +705,8 @@ export function AccessDeniedScreen({
 
 export function ClerkGate({ children }: ClerkGateProps) {
   const [config, setConfig] = useState<PublicAppConfig | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [sandboxEntered, setSandboxEntered] = useState(() => {
     try {
       return new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -717,8 +719,14 @@ export function ClerkGate({ children }: ClerkGateProps) {
     let active = true;
     const envKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY?.trim() || null;
 
+    setBackendError(null);
     fetch('/api/config')
-      .then((r) => r.json() as Promise<PublicAppConfig>)
+      .then(async (r) => {
+        if (!r.ok) {
+          throw new Error(`Backend API returned HTTP ${r.status} on /api/config.`);
+        }
+        return (await r.json()) as PublicAppConfig;
+      })
       .then((data) => {
         if (!active) return;
         setConfig({
@@ -727,8 +735,13 @@ export function ClerkGate({ children }: ClerkGateProps) {
           awsConfigured: Boolean(data.awsConfigured),
         });
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!active) return;
+        setBackendError(
+          err instanceof Error
+            ? err.message
+            : 'Could not connect to the SpotPulse backend API.'
+        );
         setConfig({
           clerkPublishableKey: envKey,
           clerkEnabled: Boolean(envKey),
@@ -739,12 +752,40 @@ export function ClerkGate({ children }: ClerkGateProps) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [retryTick]);
 
   if (!config) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
         <p className="text-sm text-slate-500">Loading SpotPulse...</p>
+      </div>
+    );
+  }
+
+  if (backendError && !config.clerkEnabled) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex items-center gap-2.5 text-red-700">
+            <ShieldAlert className="w-5 h-5 shrink-0" />
+            <h1 className="text-base font-semibold text-slate-900">
+              Backend API Unavailable
+            </h1>
+          </div>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            {backendError} If you just updated environment variables or pushed code to Vercel, wait for the deployment to finish and click Retry.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setConfig(null);
+              setRetryTick((t) => t + 1);
+            }}
+            className="h-10 w-full rounded-lg bg-slate-900 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
       </div>
     );
   }

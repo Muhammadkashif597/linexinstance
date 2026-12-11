@@ -8,10 +8,10 @@ import {
   isClerkEnabled,
   requireAllowedOperator,
   type AuthedRequest,
-} from './clerkAuth';
-import { SpotDatabase } from './db';
-import { SpotControllerService } from './ec2Service';
-import { ServerJobQueue } from './jobQueue';
+} from './clerkAuth.js';
+import { SpotDatabase } from './db.js';
+import { SpotControllerService } from './ec2Service.js';
+import { ServerJobQueue } from './jobQueue.js';
 import {
   getRegionMetadata,
   isValidAwsRegion,
@@ -21,8 +21,8 @@ import {
   validateCustomTemplateInput,
   validateExtendMinutes,
   validateLaunchInput,
-} from '../src/utils/spotFleet';
-import type { ConnectFormatMode } from '../src/types/spot';
+} from '../src/utils/spotFleet.js';
+import type { ConnectFormatMode } from '../src/types/spot.js';
 
 dotenv.config();
 

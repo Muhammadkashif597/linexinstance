@@ -1,7 +1,7 @@
 import { createClerkClient, verifyToken } from '@clerk/backend';
 import type { NextFunction, Request, Response } from 'express';
-import type { PublicAppConfig } from '../src/types/spot';
-import { isEmailAllowed, parseAllowedEmails } from '../src/utils/spotFleet';
+import type { PublicAppConfig } from '../src/types/spot.js';
+import { isEmailAllowed, parseAllowedEmails } from '../src/utils/spotFleet.js';
 
 export interface AuthedRequest extends Request {
   operatorEmail?: string | null;
